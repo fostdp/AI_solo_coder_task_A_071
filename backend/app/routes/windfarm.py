@@ -13,6 +13,36 @@ risk_engine = FuzzyRiskEngine()
 anchor_detector = AnchorRiskDetector()
 alert_manager = AlertManager(db)
 
+_cached_turbines = None
+_cached_turbines_time = None
+_cached_zones = None
+_cached_zones_time = None
+_CACHE_TTL = 30
+
+
+async def _get_turbines():
+    global _cached_turbines, _cached_turbines_time
+    now = datetime.utcnow()
+    if _cached_turbines is not None and _cached_turbines_time and (now - _cached_turbines_time).total_seconds() < _CACHE_TTL:
+        return _cached_turbines
+    cursor = db.turbines.find({})
+    turbines = await cursor.to_list(length=80)
+    _cached_turbines = turbines
+    _cached_turbines_time = now
+    return turbines
+
+
+async def _get_restricted_zones():
+    global _cached_zones, _cached_zones_time
+    now = datetime.utcnow()
+    if _cached_zones is not None and _cached_zones_time and (now - _cached_zones_time).total_seconds() < _CACHE_TTL:
+        return _cached_zones
+    cursor = db.restricted_zones.find({})
+    zones = await cursor.to_list(length=1000)
+    _cached_zones = zones
+    _cached_zones_time = now
+    return zones
+
 
 @router.get("/turbines")
 async def get_turbines():
@@ -52,40 +82,22 @@ async def report_ship_position(ship: ShipPosition):
 
     await db.ship_positions.insert_one(doc)
 
-    turbines_cursor = db.turbines.find({})
-    turbines = await turbines_cursor.to_list(length=80)
+    turbines = await _get_turbines()
+    restricted_zones = await _get_restricted_zones()
 
-    restricted_zones_cursor = db.restricted_zones.find({})
-    restricted_zones = await restricted_zones_cursor.to_list(length=1000)
-
-    closest_dcpa = float("inf")
-    closest_tcpa = float("inf")
-    closest_turbine = None
-
-    for t in turbines:
-        dcpa, tcpa = risk_engine.compute_dcpa_tcpa(
-            ship.latitude, ship.longitude, ship.sog, ship.cog,
-            t["latitude"], t["longitude"],
-        )
-        if dcpa < closest_dcpa:
-            closest_dcpa = dcpa
-            closest_tcpa = tcpa
-            closest_turbine = t
-
-    risk = risk_engine.assess_risk(closest_dcpa, closest_tcpa, ship.ship_type, ship.draft)
-
-    if risk["risk_level"] == "danger" and closest_dcpa < 500 and closest_tcpa < 10:
-        collision_vector = {
-            "from_lat": ship.latitude,
-            "from_lon": ship.longitude,
-            "to_lat": closest_turbine["latitude"],
-            "to_lon": closest_turbine["longitude"],
-            "dcpa": risk["dcpa"],
-            "tcpa": risk["tcpa"],
-            "risk_score": risk["risk_score"],
-        }
-    else:
-        collision_vector = None
+    ship_dict = {
+        "mmsi": ship.mmsi,
+        "latitude": ship.latitude,
+        "longitude": ship.longitude,
+        "sog": ship.sog,
+        "cog": ship.cog,
+        "ship_type": ship.ship_type,
+        "draft": ship.draft,
+    }
+    batch_result = risk_engine.batch_compute_risks([ship_dict], turbines)
+    result = batch_result.get(ship.mmsi, {})
+    risk = result.get("risk", {"risk_level": "safe", "risk_score": 0.0, "dcpa": float("inf"), "tcpa": float("inf")})
+    collision_vector = result.get("collision_vector")
 
     await alert_manager.process_collision_risk(
         ship.mmsi, risk, ship.latitude, ship.longitude, ship.ship_name or "",
@@ -109,10 +121,66 @@ async def report_ship_position(ship: ShipPosition):
 
 @router.post("/ships/batch")
 async def report_ship_positions(ships: List[ShipPosition]):
+    if not ships:
+        return {"status": "ok", "count": 0, "results": []}
+
+    now = datetime.utcnow()
+    docs = []
+    for ship in ships:
+        doc = ship.dict()
+        if doc["timestamp"] is None:
+            doc["timestamp"] = now
+        docs.append(doc)
+
+    await db.ship_positions.insert_many(docs)
+
+    turbines = await _get_turbines()
+    restricted_zones = await _get_restricted_zones()
+
+    ship_dicts = [
+        {
+            "mmsi": s.mmsi,
+            "latitude": s.latitude,
+            "longitude": s.longitude,
+            "sog": s.sog,
+            "cog": s.cog,
+            "ship_type": s.ship_type,
+            "draft": s.draft,
+            "ship_name": s.ship_name,
+        }
+        for s in ships
+    ]
+
+    batch_results = risk_engine.batch_compute_risks(ship_dicts, turbines)
+
     results = []
     for ship in ships:
-        r = await report_ship_position(ship)
-        results.append({"mmsi": ship.mmsi, "result": r})
+        result = batch_results.get(ship.mmsi, {})
+        risk = result.get("risk", {"risk_level": "safe", "risk_score": 0.0, "dcpa": float("inf"), "tcpa": float("inf")})
+        collision_vector = result.get("collision_vector")
+
+        await alert_manager.process_collision_risk(
+            ship.mmsi, risk, ship.latitude, ship.longitude, ship.ship_name or "",
+        )
+
+        anchor_detector.update_ship_position(
+            ship.mmsi, ship.latitude, ship.longitude, ship.sog, ship.cog, now,
+        )
+        anchor_risk = anchor_detector.check_anchor_risk(ship.mmsi, restricted_zones)
+
+        if anchor_risk:
+            await alert_manager.process_anchor_risk(anchor_risk, ship.ship_name or "")
+
+        results.append({
+            "mmsi": ship.mmsi,
+            "result": {
+                "status": "ok",
+                "risk": risk,
+                "collision_vector": collision_vector,
+                "anchor_risk": anchor_risk,
+            },
+        })
+
     return {"status": "ok", "count": len(results), "results": results}
 
 
@@ -224,6 +292,25 @@ async def get_heatmap_data(hours: int = Query(default=24)):
             "count": doc["count"],
         })
     return {"points": points, "count": len(points)}
+
+
+@router.get("/satcom/status")
+async def get_satcom_status():
+    stats = await alert_manager.satcom.get_outbox_stats()
+    return stats
+
+
+@router.put("/satcom/online")
+async def set_satcom_online(online: bool = Query(default=True)):
+    alert_manager.satcom.set_online(online)
+    return {"status": "ok", "online": online}
+
+
+@router.get("/satcom/pending")
+async def get_satcom_pending():
+    count = await alert_manager.satcom.get_pending_count()
+    stats = await alert_manager.satcom.get_outbox_stats()
+    return {"pending_count": count, "outbox_stats": stats}
 
 
 def haversine_m(lat1, lon1, lat2, lon2):

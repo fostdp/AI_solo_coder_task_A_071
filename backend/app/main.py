@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
-from .routes.windfarm import router as windfarm_router
+from .routes.windfarm import router as windfarm_router, alert_manager
 from .database import db, ping
 import asyncio
 import os
@@ -33,6 +33,14 @@ async def startup():
         print(f"[{datetime.utcnow().isoformat()}] MongoDB连接成功")
     else:
         print(f"[{datetime.utcnow().isoformat()}] MongoDB连接失败")
+    await alert_manager.start()
+    print(f"[{datetime.utcnow().isoformat()}] SatcomBridge已启动")
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    await alert_manager.stop()
+    print(f"[{datetime.utcnow().isoformat()}] SatcomBridge已停止")
 
 
 @app.get("/")

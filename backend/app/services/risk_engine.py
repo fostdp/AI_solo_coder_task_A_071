@@ -2,6 +2,40 @@ import numpy as np
 import math
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
+from collections import defaultdict
+
+
+class SpatialGrid:
+    GRID_SIZE_DEG = 0.01
+
+    def __init__(self):
+        self._cells: Dict[str, List[dict]] = defaultdict(list)
+
+    def _cell_key(self, lat: float, lon: float) -> str:
+        return f"{int(lat / self.GRID_SIZE_DEG)}_{int(lon / self.GRID_SIZE_DEG)}"
+
+    def insert(self, item: dict, lat_key: str = "latitude", lon_key: str = "longitude"):
+        key = self._cell_key(item[lat_key], item[lon_key])
+        self._cells[key].append(item)
+
+    def query_nearby(self, lat: float, lon: float, radius_cells: int = 1) -> List[dict]:
+        cx, cy = int(lat / self.GRID_SIZE_DEG), int(lon / self.GRID_SIZE_DEG)
+        results = []
+        for dx in range(-radius_cells, radius_cells + 1):
+            for dy in range(-radius_cells, radius_cells + 1):
+                key = f"{cx + dx}_{cy + dy}"
+                results.extend(self._cells.get(key, []))
+        return results
+
+    def query_all(self) -> List[dict]:
+        all_items = []
+        for items in self._cells.values():
+            all_items.extend(items)
+        return all_items
+
+
+def level_thresholds(level: str) -> float:
+    return {"safe": 0.0, "warning": 0.4, "danger": 0.7}.get(level, 0.0)
 
 
 class FuzzyRiskEngine:
@@ -27,17 +61,20 @@ class FuzzyRiskEngine:
 
     def __init__(self):
         self._build_membership_functions()
+        self._hysteresis_state: Dict[str, str] = {}
+        self._HYSTERESIS_UP = 0.05
+        self._HYSTERESIS_DOWN = 0.10
 
     def _build_membership_functions(self):
         self.dcpa_bins = np.linspace(0, 3000, 301)
-        self.dcpa_safe = self._trimf(self.dcpa_bins, 1000, 2000, 3000)
-        self.dcpa_warn = self._trimf(self.dcpa_bins, 300, 1000, 2000)
-        self.dcpa_danger = self._trimf(self.dcpa_bins, 0, 0, 500)
+        self.dcpa_safe = self._gaussmf(self.dcpa_bins, 2500, 600)
+        self.dcpa_warn = self._gaussmf(self.dcpa_bins, 1000, 400)
+        self.dcpa_danger = self._gaussmf(self.dcpa_bins, 250, 300)
 
         self.tcpa_bins = np.linspace(0, 30, 301)
-        self.tcpa_safe = self._trimf(self.tcpa_bins, 10, 20, 30)
-        self.tcpa_warn = self._trimf(self.tcpa_bins, 3, 10, 20)
-        self.tcpa_danger = self._trimf(self.tcpa_bins, 0, 0, 5)
+        self.tcpa_safe = self._gaussmf(self.tcpa_bins, 25, 6)
+        self.tcpa_warn = self._gaussmf(self.tcpa_bins, 12, 4)
+        self.tcpa_danger = self._gaussmf(self.tcpa_bins, 2.5, 2.0)
 
         self.risk_bins = np.linspace(0, 1, 101)
         self.risk_low = self._trimf(self.risk_bins, 0, 0, 0.4)
@@ -47,6 +84,45 @@ class FuzzyRiskEngine:
     @staticmethod
     def _trimf(x, a, b, c):
         return np.maximum(0, np.minimum(np.minimum((x - a) / max(b - a, 1e-9), (c - x) / max(c - b, 1e-9)), 1))
+
+    @staticmethod
+    def _gaussmf(x, mean, sigma):
+        return np.exp(-((x - mean) ** 2) / (2 * sigma ** 2))
+
+    @staticmethod
+    def _smoothing_factor(alpha: float = 0.3) -> float:
+        return alpha
+
+    def _apply_hysteresis(self, mmsi: str, new_score: float) -> str:
+        new_level = "safe"
+        if new_score >= 0.7:
+            new_level = "danger"
+        elif new_score >= 0.4:
+            new_level = "warning"
+
+        prev_level = self._hysteresis_state.get(mmsi)
+        if prev_level is None:
+            self._hysteresis_state[mmsi] = new_level
+            return new_level
+
+        level_ranks = {"safe": 0, "warning": 1, "danger": 2}
+        prev_rank = level_ranks[prev_level]
+        new_rank = level_ranks[new_level]
+
+        if new_rank > prev_rank:
+            if new_score >= level_thresholds(prev_level) + self._HYSTERESIS_UP:
+                self._hysteresis_state[mmsi] = new_level
+                return new_level
+            return prev_level
+        elif new_rank < prev_rank:
+            threshold = level_thresholds(new_level)
+            if new_score <= threshold - self._HYSTERESIS_DOWN:
+                self._hysteresis_state[mmsi] = new_level
+                return new_level
+            return prev_level
+
+        self._hysteresis_state[mmsi] = new_level
+        return new_level
 
     def compute_dcpa_tcpa(
         self,
@@ -100,7 +176,7 @@ class FuzzyRiskEngine:
         else:
             return 0.5
 
-    def assess_risk(self, dcpa: float, tcpa: float, ship_type: str, draft: float) -> Dict:
+    def assess_risk(self, dcpa: float, tcpa: float, ship_type: str, draft: float, mmsi: str = "") -> Dict:
         if dcpa == float("inf") or tcpa == float("inf"):
             return {
                 "risk_level": "safe",
@@ -122,13 +198,13 @@ class FuzzyRiskEngine:
         mu_tcpa_s = float(self.tcpa_safe[tcpa_idx])
 
         r_high = min(mu_dcpa_d, mu_tcpa_d)
-        r_medium_d = min(mu_dcpa_d, mu_tcpa_w)
-        r_medium_w = min(mu_dcpa_w, mu_tcpa_d)
+        r_medium_dd = min(mu_dcpa_d, mu_tcpa_w)
+        r_medium_dw = min(mu_dcpa_w, mu_tcpa_d)
         r_medium_ww = min(mu_dcpa_w, mu_tcpa_w)
-        r_medium = max(r_medium_d, r_medium_w, r_medium_ww)
+        r_medium_sw = max(min(mu_dcpa_s, mu_tcpa_w), min(mu_dcpa_w, mu_tcpa_s))
+        r_medium = max(r_medium_dd, r_medium_dw, r_medium_ww, r_medium_sw)
         r_low_ss = min(mu_dcpa_s, mu_tcpa_s)
-        r_low_sw = max(min(mu_dcpa_s, mu_tcpa_w), min(mu_dcpa_w, mu_tcpa_s))
-        r_low = max(r_low_ss, r_low_sw)
+        r_low = max(r_low_ss, r_medium_sw * 0.3)
 
         high_val = 0.9
         medium_val = 0.5
@@ -143,21 +219,83 @@ class FuzzyRiskEngine:
 
         adjusted_risk = min(base_risk * type_factor * draft_factor, 1.0)
 
-        if adjusted_risk >= 0.7:
-            risk_level = "danger"
-        elif adjusted_risk >= 0.4:
-            risk_level = "warning"
+        alpha = self._smoothing_factor()
+        prev_score = self._prev_scores.get(mmsi, adjusted_risk) if hasattr(self, '_prev_scores') else adjusted_risk
+        smoothed_risk = alpha * adjusted_risk + (1 - alpha) * prev_score
+        if not hasattr(self, '_prev_scores'):
+            self._prev_scores: Dict[str, float] = {}
+        self._prev_scores[mmsi] = smoothed_risk
+
+        if mmsi:
+            risk_level = self._apply_hysteresis(mmsi, smoothed_risk)
         else:
-            risk_level = "safe"
+            if smoothed_risk >= 0.7:
+                risk_level = "danger"
+            elif smoothed_risk >= 0.4:
+                risk_level = "warning"
+            else:
+                risk_level = "safe"
 
         return {
             "risk_level": risk_level,
-            "risk_score": round(adjusted_risk, 4),
+            "risk_score": round(smoothed_risk, 4),
+            "raw_risk_score": round(adjusted_risk, 4),
             "ship_type_factor": type_factor,
             "draft_factor": draft_factor,
             "dcpa": round(dcpa, 1),
             "tcpa": round(tcpa, 1),
         }
+
+    def batch_compute_risks(self, ships: List[dict], turbines: List[dict]) -> Dict[str, dict]:
+        grid = SpatialGrid()
+        for t in turbines:
+            grid.insert(t)
+
+        results = {}
+        for ship in ships:
+            mmsi = ship["mmsi"]
+            nearby_turbines = grid.query_nearby(ship["latitude"], ship["longitude"], radius_cells=2)
+
+            if not nearby_turbines:
+                nearby_turbines = grid.query_nearby(ship["latitude"], ship["longitude"], radius_cells=5)
+            if not nearby_turbines:
+                nearby_turbines = grid.query_all()
+
+            closest_dcpa = float("inf")
+            closest_tcpa = float("inf")
+            closest_turbine = None
+
+            for t in nearby_turbines:
+                dcpa, tcpa = self.compute_dcpa_tcpa(
+                    ship["latitude"], ship["longitude"], ship["sog"], ship["cog"],
+                    t["latitude"], t["longitude"],
+                )
+                if dcpa < closest_dcpa:
+                    closest_dcpa = dcpa
+                    closest_tcpa = tcpa
+                    closest_turbine = t
+
+            risk = self.assess_risk(closest_dcpa, closest_tcpa, ship.get("ship_type", "other"), ship.get("draft", 5.0), mmsi=mmsi)
+
+            collision_vector = None
+            if risk["risk_level"] == "danger" and closest_dcpa < 500 and closest_tcpa < 10 and closest_turbine:
+                collision_vector = {
+                    "from_lat": ship["latitude"],
+                    "from_lon": ship["longitude"],
+                    "to_lat": closest_turbine["latitude"],
+                    "to_lon": closest_turbine["longitude"],
+                    "dcpa": risk["dcpa"],
+                    "tcpa": risk["tcpa"],
+                    "risk_score": risk["risk_score"],
+                }
+
+            results[mmsi] = {
+                "risk": risk,
+                "collision_vector": collision_vector,
+                "closest_turbine": closest_turbine,
+            }
+
+        return results
 
 
 class AnchorRiskDetector:

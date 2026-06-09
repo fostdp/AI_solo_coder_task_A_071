@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional
 from motor.motor_asyncio import AsyncIOMotorDatabase
+from .satcom_bridge import SatcomBridge
 import uuid
 import asyncio
 
@@ -16,6 +17,13 @@ class AlertManager:
         self._collision_timers: Dict[str, datetime] = {}
         self._alert_subscribers: List = []
         self._lock = asyncio.Lock()
+        self.satcom = SatcomBridge(db)
+
+    async def start(self):
+        await self.satcom.start()
+
+    async def stop(self):
+        await self.satcom.stop()
 
     def subscribe(self, callback):
         self._alert_subscribers.append(callback)
@@ -29,6 +37,12 @@ class AlertManager:
                     cb(alert)
             except Exception:
                 pass
+
+    async def _push_via_satcom(self, alert: dict):
+        try:
+            await self.satcom.send(alert, targets=alert.get("pushed_to", []))
+        except Exception:
+            pass
 
     async def process_collision_risk(self, mmsi: str, risk: dict, lat: float, lon: float, ship_name: str = ""):
         risk_level = risk.get("risk_level", "safe")
@@ -65,6 +79,7 @@ class AlertManager:
                             }
                             await self.db.alerts.insert_one(alert)
                             await self._notify_subscribers(alert)
+                            await self._push_via_satcom(alert)
                 else:
                     self._collision_timers[mmsi] = now
             else:
@@ -101,6 +116,7 @@ class AlertManager:
                 }
                 await self.db.alerts.insert_one(alert)
                 await self._notify_subscribers(alert)
+                await self._push_via_satcom(alert)
 
     async def get_active_alerts(self, level: Optional[int] = None, limit: int = 100) -> List[dict]:
         query = {"acknowledged": False}
