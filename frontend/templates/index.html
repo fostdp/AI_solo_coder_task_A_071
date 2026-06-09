@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>海上风电场海缆保护与船舶碰撞预警系统</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link rel="stylesheet" href="/static/css/style.css" />
+</head>
+<body>
+    <div id="app">
+        <header id="header">
+            <div class="header-left">
+                <h1>🌊 海上风电场海缆保护与船舶碰撞预警系统</h1>
+                <span id="system-status" class="status-badge status-online">系统在线</span>
+            </div>
+            <div class="header-right">
+                <span id="current-time" class="time-display"></span>
+                <span id="ship-count" class="stat-badge">船舶: 0</span>
+                <span id="alert-count" class="stat-badge alert-badge">告警: 0</span>
+            </div>
+        </header>
+
+        <div id="main-content">
+            <div id="map-container">
+                <div id="map"></div>
+                <canvas id="overlay-canvas"></canvas>
+            </div>
+
+            <aside id="sidebar">
+                <div class="sidebar-section">
+                    <h3>📊 预警统计</h3>
+                    <div id="monthly-stats" class="stats-panel">
+                        <div class="stat-item">
+                            <span class="stat-label">本月告警总数</span>
+                            <span id="stat-total" class="stat-value">0</span>
+                        </div>
+                        <div class="stat-item">
+                            <span class="stat-label">一级碰撞告警</span>
+                            <span id="stat-level1" class="stat-value stat-danger">0</span>
+                        </div>
+                        <div class="stat-item">
+                            <span class="stat-label">二级海缆告警</span>
+                            <span id="stat-level2" class="stat-value stat-warning">0</span>
+                        </div>
+                        <div class="stat-item">
+                            <span class="stat-label">碰撞预警</span>
+                            <span id="stat-collision" class="stat-value">0</span>
+                        </div>
+                        <div class="stat-item">
+                            <span class="stat-label">锚害预警</span>
+                            <span id="stat-anchor" class="stat-value">0</span>
+                        </div>
+                        <div class="stat-item">
+                            <span class="stat-label">高峰时段</span>
+                            <span id="stat-peak" class="stat-value">--</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="sidebar-section">
+                    <h3>🚨 活跃告警</h3>
+                    <div id="alert-list" class="alert-list">
+                        <div class="empty-state">暂无活跃告警</div>
+                    </div>
+                </div>
+
+                <div class="sidebar-section">
+                    <h3>📈 24小时船舶流量</h3>
+                    <div id="traffic-chart" class="chart-container">
+                        <canvas id="traffic-canvas"></canvas>
+                    </div>
+                </div>
+
+                <div class="sidebar-section">
+                    <h3>🗺️ 图层控制</h3>
+                    <div class="layer-controls">
+                        <label class="layer-item">
+                            <input type="checkbox" id="layer-turbines" checked> 风机位置
+                        </label>
+                        <label class="layer-item">
+                            <input type="checkbox" id="layer-cables" checked> 海缆路由
+                        </label>
+                        <label class="layer-item">
+                            <input type="checkbox" id="layer-ships" checked> 船舶动态
+                        </label>
+                        <label class="layer-item">
+                            <input type="checkbox" id="layer-zones" checked> 禁航区
+                        </label>
+                        <label class="layer-item">
+                            <input type="checkbox" id="layer-heatmap"> 流量热力图
+                        </label>
+                        <label class="layer-item">
+                            <input type="checkbox" id="layer-vectors"> 碰撞矢量
+                        </label>
+                    </div>
+                </div>
+            </aside>
+        </div>
+
+        <div id="ship-panel" class="panel hidden">
+            <div class="panel-header">
+                <h3 id="panel-title">船舶信息</h3>
+                <button id="panel-close" class="panel-close">&times;</button>
+            </div>
+            <div class="panel-body">
+                <div class="info-grid">
+                    <div class="info-item">
+                        <span class="info-label">MMSI</span>
+                        <span id="info-mmsi" class="info-value">--</span>
+                    </div>
+                    <div class="info-item">
+                        <span class="info-label">船名</span>
+                        <span id="info-name" class="info-value">--</span>
+                    </div>
+                    <div class="info-item">
+                        <span class="info-label">航速</span>
+                        <span id="info-sog" class="info-value">-- kn</span>
+                    </div>
+                    <div class="info-item">
+                        <span class="info-label">航向</span>
+                        <span id="info-cog" class="info-value">-- °</span>
+                    </div>
+                    <div class="info-item">
+                        <span class="info-label">吃水深度</span>
+                        <span id="info-draft" class="info-value">-- m</span>
+                    </div>
+                    <div class="info-item">
+                        <span class="info-label">船舶类型</span>
+                        <span id="info-type" class="info-value">--</span>
+                    </div>
+                    <div class="info-item">
+                        <span class="info-label">DCPA</span>
+                        <span id="info-dcpa" class="info-value">-- m</span>
+                    </div>
+                    <div class="info-item">
+                        <span class="info-label">TCPA</span>
+                        <span id="info-tcpa" class="info-value">-- min</span>
+                    </div>
+                    <div class="info-item">
+                        <span class="info-label">风险等级</span>
+                        <span id="info-risk" class="info-value">--</span>
+                    </div>
+                    <div class="info-item">
+                        <span class="info-label">预计进入禁航区</span>
+                        <span id="info-entry" class="info-value">--</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
+    <script src="/static/js/app.js"></script>
+</body>
+</html>
